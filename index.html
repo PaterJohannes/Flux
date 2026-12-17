@@ -225,12 +225,13 @@
     // L'angle relatif nul dirige le jet vers le centre.
     function nozzle2() {
       const phi = +$('pos2').value * Math.PI / 180;
-      const theta = ( +$('pos2').value + +$('angle2').value ) * Math.PI / 180;
+      const alpha = +$('angle2').value * Math.PI / 180;
+      const theta = phi - alpha;
       return {
         x: .5 - .433 * Math.cos(phi),
         y: .5 - .433 * Math.sin(phi),
         dx: Math.cos(theta),
-        dy: -Math.sin(theta)
+        dy: Math.sin(theta)
       };
     }
 
