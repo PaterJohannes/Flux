@@ -110,7 +110,11 @@
     <p id="nozzleInfo" class="small"></p>
     <details>
       <summary>Vérification numérique des jets</summary>
-      <p class="small">Les deux buses utilisent la même bande près de la paroi, orientée selon leur position sur le cercle. À 180°, les masques sont images l’un de l’autre par rotation de 180°. La grille de 48 × 48 conserve une discrétisation par centres de cellules : une buse très étroite peut ne toucher aucune cellule ; pour des positions autres que les symétries exactes de la grille, les nombres de cellules peuvent encore différer.</p>
+      <p class="small">Le rectangle d’injection conserve sa profondeur de 7 % de la largeur de la grille. Il est décalé de 1,6 % de cette unité vers le centre pour éviter les pertes au bord du masque. Les traceurs partent toujours du même endroit. Chaque cellule prend une fraction de la différence entre vitesse cible et vitesse locale, égale à sa part couverte. En cas de chevauchement, on moyenne les consignes au prorata des surfaces et on retient la plus grande couverture.</p>
+      <p class="small">Au repos, pour une buse radiale de largeur ℓ et de vitesse V, le débit 2D équivalent vaut Q = P / 0,07 = ℓV en unités normalisées. La somme des surfaces fixe P. L’énergie dépend de la somme des carrés des fractions et reste sensible à la grille, surtout aux faibles largeurs. Les pas suivants dépendent du champ existant.</p>
+      <button id="tour">Balayer 360°</button>
+      <button id="csv" hidden>Exporter le CSV</button>
+      <pre id="tourOut" aria-live="polite"></pre>
       <p class="small">Les tests partent du repos, sans traceurs, avec deux jets radiaux de 0,5 m/s, durant 2 s (167 pas de 0,012 s, soit 2,004 s de temps simulé ; comme dans le code initial, la vitesse est imposée au début du dernier pas entier). Ils mesurent les changements de quantité de mouvement et d’énergie dus à l’injection seule, avant la projection ; celle-ci est évaluée séparément. La masse de chaque cellule vaut h² pour une masse surfacique unitaire, dans le bassin de côté normalisé 1. Les bilans sont exprimés dans ces unités normalisées : il s’agit de l’effet d’une vitesse imposée, non d’un flux de masse entrant. Les différences d’énergie sont signées (une vitesse imposée peut retirer de l’énergie). La projection historique reste inchangée.</p>
       <button id="test">Exécuter les tests</button>
       <pre id="testResults" aria-live="polite">Aucun test exécuté.</pre>
@@ -265,7 +269,7 @@
     // Centres de cellules dans la bande radiale ; largeur dans la direction
     // tangentielle à la paroi. L'angle relatif change le vecteur vitesse,
     // pas la section d'injection.
-    function injectionCells(b) {
+    function legacyCells(b) {
       const cells = [];
       if (!b.enabled || !(b.width > 0)) return cells;
       for (let j = 1; j < N - 1; j++) {
@@ -282,6 +286,54 @@
       return cells;
     }
 
+    // Rectangle de largeur b.width, décalé de 0,016 vers le centre.
+    // 0,459 + marge : hypot(.459,.035)+h/sqrt(2) < .475.
+    // Aucune cellule recoupée ne peut avoir son centre hors du masque.
+    const OUTER = .459, INNER = OUTER - (.475 - STRIP_INNER_RADIUS);
+    const depth = OUTER-INNER;
+    const cache = new Map();
+    function clip(poly,a,b,c) {
+      const out=[];
+      if (!poly.length) return out;
+      let p=poly[poly.length-1], d=a*p[0]+b*p[1]-c;
+      for (const q of poly) {
+        const e=a*q[0]+b*q[1]-c;
+        if ((d>0)!==(e>0)) {
+          const t=d/(d-e);
+          out.push([p[0]+t*(q[0]-p[0]),p[1]+t*(q[1]-p[1])]);
+        }
+        if (e<=0) out.push(q);
+        p=q; d=e;
+      }
+      return out;
+    }
+    function injectionCells(b) {
+      if (!b.enabled || !(b.width>0)) return [];
+      const key=[b.nx,b.ny,b.width].join('/');
+      if(cache.has(key)) return cache.get(key);
+      const cells=[];
+      cells.weights=new Map();
+      for (const k of fluidIndices) {
+        const x=k%N+.5-N/2, y=Math.floor(k/N)+.5-N/2;
+        const r=-x*b.nx-y*b.ny, s=x*b.tx+y*b.ty;
+        if(r<INNER*N-.71 || r>OUTER*N+.71 || Math.abs(s)>b.width*N/2+.71) continue;
+        // Carré unité en coordonnées locales, puis quatre demi-plans.
+        let p=[[-.5,-.5],[.5,-.5],[.5,.5],[-.5,.5]];
+        p=clip(p,b.nx,b.ny,r-INNER*N);
+        p=clip(p,-b.nx,-b.ny,OUTER*N-r);
+        p=clip(p,b.tx,b.ty,b.width*N/2-s);
+        p=clip(p,-b.tx,-b.ty,b.width*N/2+s);
+        let area=0;
+        for(let i=0;i<p.length;i++){
+          const a=p[i], z=p[(i+1)%p.length];
+          area+=(a[0]*z[1]-a[1]*z[0])/2;
+        }
+        if(area>1e-14){ cells.push(k); cells.weights.set(k,Math.min(1,area)); }
+      }
+      if(cache.size>=64) cache.clear();
+      cache.set(key,cells);
+      return cells;
+    }
     // Δp = m Δv ; ΔE = m (v_après² − v_avant²)/2.
     // En recouvrement, moyenne simultanée (pas de priorité au dernier jet).
     // Pour le bilan par jet, les contributions vectorielles s'additionnent
@@ -295,23 +347,24 @@
         if (!b.enabled || !(time < b.duration)) continue;
         for (const k of lists[n]) {
           if (!targets.has(k)) targets.set(k, []);
-          targets.get(k).push(n);
+          targets.get(k).push({n,w:lists[n].weights?.get(k) ?? 1});
         }
       }
       const result = measure ? jets.map(emptyBudget) : null;
       for (const [k, ns] of targets) {
         const oldX = U[k], oldY = V[k];
-        let newX = 0, newY = 0;
-        for (const n of ns) {
-          newX += jets[n].speed * jets[n].dx;
-          newY += jets[n].speed * jets[n].dy;
+        let sum=0, coverage=0, x=0, y=0;
+        for(const {n,w} of ns){
+          sum+=w; coverage=Math.max(coverage,w);
+          x+=w*jets[n].speed*jets[n].dx;
+          y+=w*jets[n].speed*jets[n].dy;
         }
-        newX /= ns.length;
-        newY /= ns.length;
-        if (measure) for (const n of ns) {
-          const b = jets[n];
-          const dx = (b.speed * b.dx - oldX) / ns.length;
-          const dy = (b.speed * b.dy - oldY) / ns.length;
+        const newX=oldX+coverage*(x/sum-oldX);
+        const newY=oldY+coverage*(y/sum-oldY);
+        if(measure) for(const {n,w} of ns){
+          const b=jets[n], factor=coverage*w/sum;
+          const dx=factor*(b.speed*b.dx-oldX);
+          const dy=factor*(b.speed*b.dy-oldY);
           const q = result[n];
           q.px += cellMass * dx;
           q.py += cellMass * dy;
@@ -553,11 +606,10 @@
         g.lineTo(ex - 7 * Math.cos(a + .5), ey - 7 * Math.sin(a + .5));
         g.stroke();
       }
-      const counts = jets.map(b => injectionCells(b).length);
-      $('nozzleInfo').textContent = 'Cellules ciblées : jet 1 = ' + counts[0] +
-        ' ; jet 2 = ' + (jets[1].enabled ? counts[1] : 'désactivé') +
-        (jets.some((b, n) => b.enabled && b.width > 0 && !counts[n])
-          ? '. Buse trop étroite pour la grille actuelle.' : '.');
+      const lists=jets.map(injectionCells), counts=lists.map(l=>l.length);
+      const eq=l=>l.reduce((s,k)=>s+l.weights.get(k),0).toFixed(3).replace('.',',');
+      $('nozzleInfo').textContent='Surface en cellules équivalentes • Jet 1 : '+eq(lists[0])+
+        ' • Jet 2 : '+(jets[1].enabled?eq(lists[1]):'désactivé');
 
       // Indications textuelles sous le bassin.
       $('clock').textContent = 'Temps : ' + t.toFixed(2).replace('.', ',') + ' s';
@@ -788,12 +840,12 @@
         rows.push({width, old, corrected, noProjection});
         check(width + '% : reproduction des anciens nombres', old.counts[0] === newN && old.counts[1] === oldN);
         check(width + '% : nombres corrigés et rotation exacte du masque',
-          lists[0].length === newN && mirror(lists));
+          close(lists[0].reduce((s,k)=>s+lists[0].weights.get(k),0),depth*width/100/cellMass) && mirror(lists));
         const q = corrected.first.source;
         check(width + '% : premier pas conforme au calcul direct',
-          close(q[0].px, newN * cellMass * .5) &&
-          close(q[1].px, -newN * cellMass * .5) &&
-          close(q[0].energy, newN * cellMass * .5 ** 2 / 2) &&
+          close(q[0].px, depth*width/100*.5) &&
+          close(q[1].px, -depth*width/100*.5) &&
+          close(q[0].energy, lists[0].reduce((s,k)=>s+lists[0].weights.get(k)**2,0)*cellMass*.125) &&
           close(q[0].energy, q[1].energy));
         for (const [name, run] of [['avec projection', corrected], ['sans projection', noProjection]]) {
           const [a,b] = run.total;
@@ -827,7 +879,7 @@
       inject(UR, VR, reversed, reversed.map(injectionCells), 0);
       check('Buses superposées : indépendance de l’ordre',
         U.every((x,k) => x === UR[k] && V[k] === VR[k]) &&
-        overlap.map(injectionCells)[0].every(k => U[k] === .75));
+        overlap.map(injectionCells)[0].every(k => close(U[k],.75*injectionCells(overlap[0]).weights.get(k))));
       const expired = [nozzle(0, 0, 7, .5, 2)];
       const [UE,VE] = fieldState();
       inject(UE, VE, expired, expired.map(injectionCells), 2);
@@ -848,7 +900,7 @@
       const out = [];
       for (const {width, old, corrected, noProjection} of r.rows) {
         out.push('=== Épaisseur ' + width + ' % ===',
-          'Ancienne géométrie : ' + old.counts.join(' / ') + ' cellules',
+          'Avant le 20 décembre : ' + old.counts.join(' / ') + ' cellules',
           'Premier pas, avant projection :\n' + list(old.first.source),
           '  P nette = ' + vector(old.first.before),
           stage(old.first),
@@ -873,6 +925,57 @@
       return out.join('\n');
     }
     // Le même code peut être relancé sans changer les réglages ni le champ animé.
+    function sweep() {
+      const data=['largeur_pct;position_deg;cellules_avant;cellules_apres;Q_equiv_avant;Q_equiv_apres;P_avant;P_apres;E_avant;E_apres;erreur_symetrie'];
+      const report=['Tour complet • 0 à 359° • premier pas au repos, avant projection',
+        'P = norme de la quantité de mouvement d’un jet. E = énergie du même jet.',
+        'Avant = sélection par centres du 20 décembre. Après = surfaces pondérées.'];
+      let worst=0, sym=0;
+      const range=a=>[Math.min(...a),Math.max(...a)].map(x=>x.toExponential(6)).join(' à ');
+      const [U,V]=fieldState();
+      for(let m=1;m<=14;m++){
+        const w=m/2, old=[], now=[], energies=[], prior=[];
+        for(let i=0;i<360;i++){
+          const jets=[i,i+180].map(a=>nozzle(a,0,w,.5,2));
+          const n=legacyCells(jets[0]).length;
+          const lists=jets.map(injectionCells);
+          U.fill(0); V.fill(0);
+          const [a,b]=inject(U,V,jets,lists,0,true);
+          const P=Math.hypot(a.px,a.py), ref=.5*depth*w/100;
+          const err=Math.max(symmetry(U,V),Math.abs(a.energy-b.energy),
+                             Math.abs(a.px+b.px),Math.abs(a.py+b.py));
+          sym=Math.max(sym,err);
+          worst=Math.max(worst,Math.abs(P/ref-1));
+          old.push(n*cellMass*.5); now.push(P);
+          prior.push(n*cellMass*.125); energies.push(a.energy);
+          data.push([w,i,n,lists[0].length,n*cellMass*.5/depth,P/depth,n*cellMass*.5,P,n*cellMass*.125,a.energy,err].join(';').replaceAll('.',','));
+        }
+        report.push(w+' %','  P avant : '+range(old)+'  →  '+range(now),
+          '  E avant : '+range(prior)+'  →  '+range(energies));
+      }
+      report.splice(3,0,'Écart relatif maximal de P à la cible : '+worst.toExponential(3),
+        'Erreur absolue maximale de symétrie : '+sym.toExponential(3),
+        (worst<1e-10 && sym<1e-10 ? 'OK' : 'ÉCHEC')+' sur 5 040 configurations','');
+      return {data,report:report.join('\n')};
+    }
+    $('tour').onclick=()=>{
+      $('tour').disabled=true;
+      $('tourOut').textContent='Calcul en cours…';
+      setTimeout(()=>{
+        try {
+          const r=sweep();
+          $('tourOut').textContent=r.report;
+          $('csv').hidden=false;
+          $('csv').onclick=()=>{
+            const a=document.createElement('a');
+            a.href=URL.createObjectURL(new Blob(['\ufeff'+r.data.join('\r\n')],{type:'text/csv;charset=utf-8'}));
+            a.download='Flux-360.csv'; a.click();
+            setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+          };
+        } catch(e){ $('tourOut').textContent='Erreur : '+e.message; }
+        finally { $('tour').disabled=false; }
+      },30);
+    };
     $('test').onclick = () => {
       $('test').disabled = true;
       $('testResults').textContent = 'Calcul des expériences…';
@@ -893,3 +996,4 @@
   </script>
 </body>
 </html>
+
