@@ -110,8 +110,8 @@
     <p id="nozzleInfo" class="small"></p>
     <details>
       <summary>Vérification numérique des jets</summary>
-      <p class="small">Le rectangle d’injection conserve sa profondeur de 7 % de la largeur de la grille. Il est décalé de 1,6 % de cette unité vers le centre pour éviter les pertes au bord du masque. Les traceurs partent toujours du même endroit. Chaque cellule prend une fraction de la différence entre vitesse cible et vitesse locale, égale à sa part couverte. En cas de chevauchement, on moyenne les consignes au prorata des surfaces et on retient la plus grande couverture.</p>
-      <p class="small">Au repos, pour une buse radiale de largeur ℓ et de vitesse V, le débit 2D équivalent vaut Q = P / 0,07 = ℓV en unités normalisées. La somme des surfaces fixe P. L’énergie dépend de la somme des carrés des fractions et reste sensible à la grille, surtout aux faibles largeurs. Les pas suivants dépendent du champ existant.</p>
+      <p class="small">Le rectangle d’injection conserve sa profondeur de 7 % de la largeur de la grille. Il est décalé de 1,6 % de cette unité vers le centre pour éviter les pertes au bord du masque. Les traceurs partent toujours du même endroit. Chaque cellule prend une fraction de la différence entre vitesse cible et vitesse locale, calculée à partir de la surface couverte puis ajustée pour stabiliser l’énergie initiale. En cas de chevauchement, on moyenne les consignes au prorata des poids ajustés et on retient le plus grand poids.</p>
+      <p class="small">Au repos, pour une buse radiale de largeur ℓ et de vitesse V, le débit 2D équivalent vaut Q = P / 0,07 = ℓV en unités normalisées. La somme des poids fixe P et la somme de leurs carrés fixe l’énergie initiale. Pour chaque largeur, on vise le minimum observé sur 360 positions espacées de 1°, relevé si nécessaire au minimum compatible avec le nombre de cellules disponibles (0,5 à 1,5 %). Ces invariants concernent les jets sans recouvrement, avant projection. Les pas suivants dépendent du champ existant.</p>
       <button id="tour">Balayer 360°</button>
       <button id="csv" hidden>Exporter le CSV</button>
       <pre id="tourOut" aria-live="polite"></pre>
@@ -307,10 +307,7 @@
       }
       return out;
     }
-    function injectionCells(b) {
-      if (!b.enabled || !(b.width>0)) return [];
-      const key=[b.nx,b.ny,b.width].join('/');
-      if(cache.has(key)) return cache.get(key);
+    function areaCells(b) {
       const cells=[];
       cells.weights=new Map();
       for (const k of fluidIndices) {
@@ -330,6 +327,62 @@
         }
         if(area>1e-14){ cells.push(k); cells.weights.set(k,Math.min(1,area)); }
       }
+      return cells;
+    }
+    // S = somme des poids (débit équivalent), T = somme des carrés
+    // (énergie au repos, à un facteur constant près). Pour n cellules,
+    // Cauchy impose T >= S²/n. Calcul une seule fois par largeur.
+    const targetsByWidth = new Map();
+    const sum = a => a.reduce((s,x)=>s+x,0);
+    const norm2 = a => a.reduce((s,x)=>s+x*x,0);
+    function energyTarget(width) {
+      if (!targetsByWidth.has(width)) {
+        const S=width*depth/cellMass;
+        let minimum=Infinity, floor=0;
+        for(let i=0;i<360;i++) {
+          const cells=areaCells(nozzle(i,0,width*100,1,1));
+          minimum=Math.min(minimum,norm2([...cells.weights.values()]));
+          floor=Math.max(floor,S*S/cells.length);
+        }
+        targetsByWidth.set(width,Math.max(minimum,floor));
+      }
+      return targetsByWidth.get(width);
+    }
+    function injectionCells(b) {
+      if (!b.enabled || !(b.width>0)) return [];
+      const key=[b.nx,b.ny,b.width].join('/');
+      if(cache.has(key)) return cache.get(key);
+      const cells=areaCells(b);
+      const raw=[...cells.weights.values()];
+      const S=b.width*depth/cellMass, T=energyTarget(b.width);
+      cells.rawEnergy=norm2(raw);
+      const sumRaw=sum(raw);
+      const w=raw.map(x=>x*(S/sumRaw));
+      const mean=S/w.length, floor=S*mean;
+      let adjusted;
+      if (norm2(w)>=T-1e-13) {
+        // Réduire les écarts à la moyenne sans changer la somme.
+        const factor=T-floor<1e-13 ? 0 :
+          Math.min(1,Math.sqrt((T-floor)/norm2(w.map(x=>x-mean))));
+        adjusted=w.map(x=>mean+factor*(x-mean));
+      } else {
+        // Buses très fines : concentrer progressivement le profil sur
+        // l'axe de la buse. Les deux profils ont la même somme S.
+        const focus=cells.map((k,i)=>{
+          const x=k%N+.5-N*b.x, y=Math.floor(k/N)+.5-N*b.y;
+          return w[i]*Math.exp(-2*(x*x+y*y));
+        });
+        const scale=S/sum(focus);
+        const delta=focus.map((x,i)=>scale*x-w[i]);
+        // Résoudre ||w + t delta||² = T sur [0,1].
+        const A=norm2(delta), B=sum(w.map((x,i)=>x*delta[i]));
+        const t=(Math.sqrt(B*B+A*(T-norm2(w)))-B)/A;
+        adjusted=w.map((x,i)=>x+t*delta[i]);
+      }
+      if (adjusted.some(x=>!Number.isFinite(x)||x< -1e-12||x>1+1e-12)
+          || Math.abs(norm2(adjusted)-T)>1e-10)
+        throw new Error('Profil hors des limites de la grille.');
+      cells.forEach((k,i)=>cells.weights.set(k,clamp(adjusted[i],0,1)));
       if(cache.size>=64) cache.clear();
       cache.set(key,cells);
       return cells;
@@ -926,15 +979,16 @@
     }
     // Le même code peut être relancé sans changer les réglages ni le champ animé.
     function sweep() {
-      const data=['largeur_pct;position_deg;cellules_avant;cellules_apres;Q_equiv_avant;Q_equiv_apres;P_avant;P_apres;E_avant;E_apres;erreur_symetrie'];
+      const data=['largeur_pct;position_deg;cellules_avant;cellules_apres;Q_equiv_avant;Q_equiv_apres;P_avant;P_apres;E_avant;E_apres;erreur_symetrie;E_surfaces;E_cible'];
       const report=['Tour complet • 0 à 359° • premier pas au repos, avant projection',
         'P = norme de la quantité de mouvement d’un jet. E = énergie du même jet.',
-        'Avant = sélection par centres du 20 décembre. Après = surfaces pondérées.'];
-      let worst=0, sym=0;
+        'Avant = sélection par centres du 20 décembre. Surfaces = pondération géométrique. Après = poids ajustés.'];
+      let worst=0, sym=0, energyError=0;
       const range=a=>[Math.min(...a),Math.max(...a)].map(x=>x.toExponential(6)).join(' à ');
       const [U,V]=fieldState();
       for(let m=1;m<=14;m++){
-        const w=m/2, old=[], now=[], energies=[], prior=[];
+        const w=m/2, old=[], now=[], energies=[], prior=[], surfaces=[];
+        const target=energyTarget(w/100)*cellMass*.125;
         for(let i=0;i<360;i++){
           const jets=[i,i+180].map(a=>nozzle(a,0,w,.5,2));
           const n=legacyCells(jets[0]).length;
@@ -946,16 +1000,20 @@
                              Math.abs(a.px+b.px),Math.abs(a.py+b.py));
           sym=Math.max(sym,err);
           worst=Math.max(worst,Math.abs(P/ref-1));
+          const raw=lists[0].rawEnergy*cellMass*.125;
+          surfaces.push(raw);
+          energyError=Math.max(energyError,Math.abs(a.energy/target-1),Math.abs(b.energy/target-1));
           old.push(n*cellMass*.5); now.push(P);
           prior.push(n*cellMass*.125); energies.push(a.energy);
-          data.push([w,i,n,lists[0].length,n*cellMass*.5/depth,P/depth,n*cellMass*.5,P,n*cellMass*.125,a.energy,err].join(';').replaceAll('.',','));
+          data.push([w,i,n,lists[0].length,n*cellMass*.5/depth,P/depth,n*cellMass*.5,P,n*cellMass*.125,a.energy,err,raw,target].join(';').replaceAll('.',','));
         }
         report.push(w+' %','  P avant : '+range(old)+'  →  '+range(now),
-          '  E avant : '+range(prior)+'  →  '+range(energies));
+          '  E avant : '+range(prior),'  E surfaces : '+range(surfaces),'  E après : '+range(energies));
       }
       report.splice(3,0,'Écart relatif maximal de P à la cible : '+worst.toExponential(3),
         'Erreur absolue maximale de symétrie : '+sym.toExponential(3),
-        (worst<1e-10 && sym<1e-10 ? 'OK' : 'ÉCHEC')+' sur 5 040 configurations','');
+        'Écart relatif maximal de E à la cible : '+energyError.toExponential(3),
+        (worst<1e-10 && energyError<1e-10 && sym<1e-10 ? 'OK' : 'ÉCHEC')+' sur 5 040 configurations','');
       return {data,report:report.join('\n')};
     }
     $('tour').onclick=()=>{
