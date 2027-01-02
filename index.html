@@ -1,11 +1,13 @@
 <!doctype html>
 <html lang="fr">
 <!-- Copie autonome de PaterJohannes/Flux/index.html, blob Git 8330e40fb5ca5fd59dada2a16ce6b5795b0ae2fe.
-     30 décembre 2026 : pondération géométrique et équilibrage robuste sur 360°. -->
+     30 décembre 2026 : pondération géométrique et équilibrage robuste sur 360°.
+     2 janvier 2027 : projection orthogonale compatible D G, sans écrêtage de vitesse.
+     Source Git (blob) : 5343f96c820786445b2abe1c999339b31a5dbbc95. -->
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Flux — pondération géométrique 360°</title>
+  <title>Flux — projection compatible</title>
 
   <style>
     /* Présentation : aucune influence sur le calcul du fluide. */
@@ -108,6 +110,7 @@
       <span id="count">0 particule</span>
     </div>
     <p id="status">Fluide au repos.</p>
+    <p id="projectionInfo" class="small" aria-live="off"></p>
     <p id="nozzleInfo" class="small"></p>
     <details>
       <summary>Vérification numérique des jets</summary>
@@ -119,9 +122,16 @@
       <pre id="tourOut" aria-live="polite"></pre>
       <canvas id="sweepPlot" width="520" height="300" hidden aria-label="Variation de P et E en fonction de l’orientation, largeur 7 %"></canvas>
       <p class="small">P et E : premier pas au repos, avant projection. Le nombre de cellules touchées peut varier ; la surface totale équivalente et les bilans sont les grandeurs pertinentes.</p>
-      <p class="small">Les tests partent du repos, sans traceurs, avec deux jets radiaux de 0,5 m/s, durant 2 s (167 pas de 0,012 s, soit 2,004 s de temps simulé ; comme dans le code initial, la vitesse est imposée au début du dernier pas entier). Ils mesurent les changements de quantité de mouvement et d’énergie dus à l’injection seule, avant la projection ; celle-ci est évaluée séparément. La masse de chaque cellule vaut h² pour une masse surfacique unitaire, dans le bassin de côté normalisé 1. Les bilans sont exprimés dans ces unités normalisées : il s’agit de l’effet d’une vitesse imposée, non d’un flux de masse entrant. Les différences d’énergie sont signées (une vitesse imposée peut retirer de l’énergie). La projection historique reste inchangée.</p>
+      <p class="small">Les tests partent du repos, sans traceurs, avec deux jets radiaux de 0,5 m/s, durant 2 s (167 pas de 0,012 s, soit 2,004 s de temps simulé ; comme dans le code initial, la vitesse est imposée au début du dernier pas entier). Ils mesurent les changements de quantité de mouvement et d’énergie dus à l’injection seule, avant la projection ; celle-ci est évaluée séparément. La masse de chaque cellule vaut h² pour une masse surfacique unitaire, dans le bassin de côté normalisé 1. Les bilans sont exprimés dans ces unités normalisées : il s’agit de l’effet d’une vitesse imposée, non d’un flux de masse entrant. Les différences d’énergie sont signées (une vitesse imposée peut retirer de l’énergie). La projection compatible impose un flux normal nul aux faces du masque et retire le gradient orthogonal (voir les tests ci-dessous).</p>
       <button id="test">Exécuter les tests</button>
       <pre id="testResults" aria-live="polite">Aucun test exécuté.</pre>
+    </details>
+    <details>
+      <summary>Incompressibilité et projection</summary>
+      <p class="small">Divergence des flux moyens entre cellules, flux nul sur les faces externes du masque circulaire. Gradient G = −Dᵀ, opérateur de pression L = DG. Gradients conjugués préconditionnés, résidu réel vérifié après correction. La paroi discrète est en escalier ; ce n’est pas une condition exacte sur le cercle continu. Les vitesses co-localisées peuvent encore contenir des oscillations à l’échelle de la maille invisibles dans les flux moyens. Le champ uniforme n’est notamment pas un gradient discret exact aux parois. Les jets imposent une vitesse à l’intérieur du bassin, pas un débit de masse entrant.</p>
+      <p class="small">Comparaison avec la projection de départ (Jacobi 65 et 6 500 itérations), contrôle de l’adjonction, du résidu, du flux aux parois, de l’énergie et de l’idempotence. Les champs d’essai, définis dans le code, sont déterministes. Les tests de jets précédents sont conservés et complétés. Ils n’affectent pas l’animation.</p>
+      <button id="projectionTest">Tester la projection</button>
+      <pre id="projectionResults" style="white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 ui-monospace,monospace" aria-live="polite">Aucun test exécuté.</pre>
     </details>
   </main>
 
@@ -528,7 +538,121 @@
 
     }
 
-    function divergence(u, v, div) {
+    // Projection orthogonale sur ker(D). Les vitesses restent au centre des
+    // cellules : les flux normaux aux faces intérieures sont les moyennes des
+    // deux centres et ceux aux faces extérieures sont exactement nuls.
+    // Cela représente une paroi imperméable en escalier, à glissement libre.
+    // D = divergence de ces flux, G = -D^T (produit scalaire de masse h²).
+    // Le Laplacien compatible est L = D G, pas le stencil à cinq points.
+    const fluidIndices = Int32Array.from(Array.from(mask.keys()).filter(k => mask[k]));
+    const fluidCount = fluidIndices.length;
+    const east = new Int32Array(L), west = new Int32Array(L);
+    const south = new Int32Array(L), north = new Int32Array(L);
+    const inverseDiag = new Float64Array(L);
+    for (const k of fluidIndices) {
+      east[k] = mask[k+1] ? k+1 : -1;
+      west[k] = mask[k-1] ? k-1 : -1;
+      south[k] = mask[k+N] ? k+N : -1;
+      north[k] = mask[k-N] ? k-N : -1;
+      const e=+(east[k]>=0), w=+(west[k]>=0), s=+(south[k]>=0), n=+(north[k]>=0);
+      // Diagonale de A = D D^T : norme carrée de la ligne de D.
+      inverseDiag[k] = 4*h*h/(e+w+s+n+(e-w)**2+(s-n)**2);
+    }
+    const halfInvH = .5/h;
+    function divergence(U,V,D) {
+      D.fill(0);
+      for(const k of fluidIndices) {
+        const e=east[k], w=west[k], s=south[k], n=north[k];
+        D[k]=halfInvH*((e>=0?U[k]+U[e]:0)-(w>=0?U[k]+U[w]:0)
+                      +(s>=0?V[k]+V[s]:0)-(n>=0?V[k]+V[n]:0));
+      }
+    }
+    function gradient(P,X,Y) {
+      for(const k of fluidIndices) {
+        const e=east[k], w=west[k], s=south[k], n=north[k];
+        X[k]=halfInvH*((e>=0?P[e]-P[k]:0)+(w>=0?P[k]-P[w]:0));
+        Y[k]=halfInvH*((s>=0?P[s]-P[k]:0)+(n>=0?P[k]-P[n]:0));
+      }
+    }
+    const work=Array.from({length:6},()=>new Float64Array(L));
+    const [gradX,gradY,residual,direction,Ad,zvec]=work;
+    function dot(A,B) {
+      let x=0;
+      for(const k of fluidIndices) x+=A[k]*B[k];
+      return x;
+    }
+    function mean(A) {
+      let x=0;
+      for(const k of fluidIndices) x+=A[k];
+      return x/fluidCount;
+    }
+    function applyA(P,AP) {
+      gradient(P,gradX,gradY);
+      divergence(gradX,gradY,AP);
+      for(const k of fluidIndices) AP[k]=-AP[k];
+    }
+    // q = dt*p ; résoudre A q = -D U par gradient conjugué préconditionné.
+    // Le noyau constant de A est éliminé par la compatibilité des flux fermés.
+    // Partir de zéro évite toute dépendance de la pression au pas précédent.
+    // Vérifier le résidu VRAI, pas uniquement celui mis à jour par récurrence.
+    function project(U,V,P,PN,D) {
+      divergence(U,V,D);
+      const initialRMS=Math.sqrt(dot(D,D)/fluidCount);
+      const tolerance=Math.max(1e-12,initialRMS*1e-12);
+      const meanD=mean(D);
+      P.fill(0);
+      let iterations=0, rms=initialRMS;
+      if(initialRMS>tolerance) {
+        for(const k of fluidIndices) {
+          residual[k]=-D[k]+meanD;
+          zvec[k]=inverseDiag[k]*residual[k];
+          direction[k]=zvec[k];
+        }
+        let rz=dot(residual,zvec);
+        while(iterations<1500) {
+          applyA(direction,Ad);
+          const denom=dot(direction,Ad);
+          if(!(denom>0)||!Number.isFinite(denom)||!Number.isFinite(rz)) break;
+          const alpha=rz/denom;
+          let rr=0;
+          for(const k of fluidIndices) {
+            P[k]+=alpha*direction[k];
+            residual[k]-=alpha*Ad[k];
+            rr+=residual[k]**2;
+          }
+          iterations++;
+          if(Math.sqrt(rr/fluidCount)<=tolerance) {
+            applyA(P,Ad);
+            let trueRR=0;
+            for(const k of fluidIndices) {
+              residual[k]=-D[k]+meanD-Ad[k];
+              trueRR+=residual[k]**2;
+            }
+            if(Math.sqrt(trueRR/fluidCount)<=tolerance) break;
+            // Redémarrage si le résidu récursif dérive (arrondi numérique).
+            for(const k of fluidIndices) direction[k]=zvec[k]=inverseDiag[k]*residual[k];
+            rz=dot(residual,zvec);
+            continue;
+          }
+          for(const k of fluidIndices) zvec[k]=inverseDiag[k]*residual[k];
+          const next=dot(residual,zvec), beta=next/rz;
+          for(const k of fluidIndices) direction[k]=zvec[k]+beta*direction[k];
+          rz=next;
+        }
+        const gauge=mean(P);
+        for(const k of fluidIndices) P[k]-=gauge;
+        gradient(P,gradX,gradY);
+        for(const k of fluidIndices) {
+          U[k]-=gradX[k]; V[k]-=gradY[k]; P[k]/=dt;
+        }
+        divergence(U,V,D);
+        rms=Math.sqrt(dot(D,D)/fluidCount);
+      }
+      return {iterations,initialRMS,rms,tolerance,meanD,converged:rms<=tolerance*1.05};
+    }
+
+    // Référence historique, utilisée exclusivement dans les tests.
+    function legacyDivergence(u, v, div) {
       // 4.3 Divergence discrète : mesure de la compression locale
       // du champ numérique (elle devrait être nulle idéalement).
       for (let j = 1; j < N - 1; j++) {
@@ -546,12 +670,12 @@
 
     }
 
-    function project(u, v, p, pn, div) {
-      divergence(u, v, div);
+    function legacyProject(u, v, p, pn, div, iterations=65) {
+      legacyDivergence(u, v, div);
       // 4.4 Pression numérique : 65 itérations de Jacobi
       // pour approximer la solution de l'équation de Poisson.
       p.fill(0);
-      for (let z = 0; z < 65; z++) {
+      for (let z = 0; z < iterations; z++) {
         for (let j = 1; j < N - 1; j++) {
           for (let i = 1; i < N - 1; i++) {
             let k = idx(i, j);
@@ -595,12 +719,13 @@
 
     }
 
+    let lastProjection = null;
     function solve() {
       const jets = [nozzle1(), nozzle2()];
       const lists = jets.map(injectionCells);
       advect(u, v, un, vn);
       inject(u, v, jets, lists, t);
-      project(u, v, p, pn, div);
+      lastProjection = project(u, v, p, pn, div);
 
       // 4.6 Émission de traceurs à intervalles temporels réguliers.
       function emit(rate, duration, phase, create) {
@@ -741,6 +866,9 @@
         ' • Jet 2 : '+(jets[1].enabled?eq(lists[1]):'désactivé');
 
       // Indications textuelles sous le bassin.
+      $('projectionInfo').textContent = lastProjection ?
+        'Divergence RMS : '+lastProjection.rms.toExponential(2)+' s⁻¹ · '+lastProjection.iterations+' itérations'+
+        (lastProjection.converged?'':' · TOLÉRANCE NON ATTEINTE') : '';
       $('clock').textContent = 'Temps : ' + t.toFixed(2).replace('.', ',') + ' s';
       $('count').textContent = particles.length + ' particules';
       $('status').textContent = !running
@@ -792,6 +920,7 @@
       vn.fill(0);
       p.fill(0);
       pn.fill(0);
+      lastProjection=null;
       particles = [];
       segments = [];
       tg.clearRect(0, 0, trails.width, trails.height);
@@ -881,7 +1010,6 @@
     function fieldState() {
       return Array.from({length: 7}, () => new Float64Array(L));
     }
-    const fluidIndices = Array.from(mask.keys()).filter(k => mask[k]);
     function moments(U, V) {
       let px = 0, py = 0, energy = 0;
       for (const k of fluidIndices) {
@@ -923,6 +1051,7 @@
       const [U, V, UN, VN, P, PN, D] = fieldState();
       let time = 0;
       let first, last, maxBefore = 0, maxAfter = 0, maxClosure = 0;
+      let maxDivergenceBefore=0,maxDivergenceAfter=0,maxEnergyIncrease=0,maxPythagoras=0,maxWall=0,maxFluxClosure=0,nonConverged=0,maxIterations=0;
       const total = jets.map(emptyBudget);
       for (let step = 0; step < steps; step++) {
         advect(U, V, UN, VN);
@@ -937,17 +1066,31 @@
           Math.abs(before.py - initial.py - delta.py),
           Math.abs(before.energy - initial.energy - delta.energy));
         const sb = symmetry(U, V), db = divergenceRMS(U, V, D);
-        if (useProjection) project(U, V, P, PN, D);
+        let diagnostics;
+        if (useProjection) {
+          const U0=U.slice(), V0=V.slice();
+          diagnostics=project(U,V,P,PN,D);
+          const energy=energyDiagnostics(U0,V0,U,V), walls=faceDiagnostics(U,V,D);
+          maxEnergyIncrease=Math.max(maxEnergyIncrease,energy.after-energy.before);
+          maxPythagoras=Math.max(maxPythagoras,energy.pythagoras);
+          maxWall=Math.max(maxWall,walls.wallMax);
+          maxFluxClosure=Math.max(maxFluxClosure,walls.closure);
+          nonConverged+=+!diagnostics.converged;
+          maxIterations=Math.max(maxIterations,diagnostics.iterations);
+        }
         const after = moments(U, V);
         const sa = symmetry(U, V), da = divergenceRMS(U, V, D);
         maxBefore = Math.max(maxBefore, sb);
         maxAfter = Math.max(maxAfter, sa);
+        maxDivergenceBefore=Math.max(maxDivergenceBefore,db);
+        maxDivergenceAfter=Math.max(maxDivergenceAfter,da);
         last = {source, sb, db, before, sa, da, after};
         if (!step) first = last;
         time += dt;
       }
       return {counts: lists.map(a => a.length), steps, time, first, last,
-        total, maxBefore, maxAfter, maxClosure};
+        total, maxBefore, maxAfter, maxClosure,maxDivergenceBefore,maxDivergenceAfter,
+        maxEnergyIncrease,maxPythagoras,maxWall,maxFluxClosure,nonConverged,maxIterations};
     }
     function runExperiments() {
       const rows = [];
@@ -1067,6 +1210,200 @@
         ...r.checks.filter(c => !c.pass).map(c => 'ÉCHEC : ' + c.name));
       return out.join('\n');
     }
+    // Contrôle indépendant : reconstruction de toutes les faces de la grille.
+    // Une face intérieure reçoit un seul flux, compté avec deux signes opposés.
+    // À la paroi l'image fantôme a une vitesse normale opposée -> flux nul.
+    function faceDiagnostics(U,V,D) {
+      const F=new Float64Array((N+1)*N), H=new Float64Array(N*(N+1));
+      let wallMax=0, wallFaces=0, wallNet=0, divError=0, globalFlux=0;
+      for(let j=0;j<N;j++) for(let i=0;i<=N;i++) {
+        const l=i>0?idx(i-1,j):-1, r=i<N?idx(i,j):-1;
+        const ml=l>=0&&mask[l], mr=r>=0&&mask[r];
+        if(ml&&mr) F[i+j*(N+1)]=(U[l]+U[r])/2;
+        else if(ml||mr) {
+          const normal=ml?U[l]:U[r];
+          const face=(normal+(-normal))/2;
+          F[i+j*(N+1)]=face;
+          wallMax=Math.max(wallMax,Math.abs(face)); wallNet+=(ml?1:-1)*face*h; wallFaces++;
+        }
+      }
+      for(let j=0;j<=N;j++) for(let i=0;i<N;i++) {
+        const l=j>0?idx(i,j-1):-1, r=j<N?idx(i,j):-1;
+        const ml=l>=0&&mask[l], mr=r>=0&&mask[r];
+        if(ml&&mr) H[i+j*N]=(V[l]+V[r])/2;
+        else if(ml||mr) {
+          const normal=ml?V[l]:V[r];
+          const face=(normal+(-normal))/2;
+          H[i+j*N]=face;
+          wallMax=Math.max(wallMax,Math.abs(face)); wallNet+=(ml?1:-1)*face*h; wallFaces++;
+        }
+      }
+      for(const k of fluidIndices) {
+        const i=k%N,j=Math.floor(k/N);
+        const d=(F[i+1+j*(N+1)]-F[i+j*(N+1)]+H[k+N]-H[k])/h;
+        divError=Math.max(divError,Math.abs(d-D[k]));
+        globalFlux+=d*h*h;
+      }
+      return {wallMax,wallNet,wallFaces,divError,globalFlux,closure:Math.abs(globalFlux-wallNet)};
+    }
+    function energyDiagnostics(U0,V0,U,V) {
+      const before=moments(U0,V0).energy, after=moments(U,V).energy;
+      let removed=0,cross=0;
+      for(const k of fluidIndices) {
+        const x=U0[k]-U[k], y=V0[k]-V[k];
+        removed+=(x*x+y*y)*cellMass/2;
+        cross+=(U[k]*x+V[k]*y)*cellMass;
+      }
+      return {before,after,removed,cross,pythagoras:Math.abs(before-after-removed)};
+    }
+    function projectionExperiments() {
+      const checks=[], rows=[];
+      const check=(name,value)=>checks.push({name,pass:!!value});
+      const [U,V,UN,VN,P,PN,D]=fieldState();
+      const [Q,GX,GY,A,B,LD,DC]=fieldState();
+      // Champ localisé : fréquence pi/2 rad/maille, enveloppe gaussienne.
+      // Normalisé à la RMS communiquée le 1er janvier ; la définition exacte
+      // du champ de ce test n'étant pas connue, ce n'est pas sa reproduction.
+      for(const k of fluidIndices) {
+        const i=k%N,j=Math.floor(k/N);
+        U[k]=Math.sin(i*Math.PI/2)*Math.exp(-((i-24)**2+(j-24)**2)/50);
+      }
+      const factor=2.445942/divergenceRMS(U,V,D);
+      for(const k of fluidIndices) U[k]*=factor;
+      const localized={U:U.slice(),V:V.slice()};
+      let state=71237;
+      const rnd=()=>{state=(Math.imul(state,1664525)+1013904223)>>>0;return state/4294967296-.5;};
+      for(const k of fluidIndices){U[k]=rnd();V[k]=rnd();Q[k]=rnd();}
+      divergence(U,V,D); legacyDivergence(U,V,LD);
+      gradient(Q,GX,GY);
+      const lhs=dot(Q,D), rhs=-(dot(U,GX)+dot(V,GY));
+      const adjointError=Math.abs(lhs-rhs)/Math.max(1,Math.abs(lhs),Math.abs(rhs));
+      check('Divergence historique et divergence de flux identiques',fluidIndices.every(k=>Math.abs(D[k]-LD[k])<1e-12));
+      check('Adjonction D = −Gᵀ',adjointError<1e-12);
+      applyA(Q,A); divergence(GX,GY,B); // GX/GY sont des tableaux indépendants du solveur.
+      const compositionError=Math.max(...Array.from(fluidIndices,k=>Math.abs(A[k]+B[k])));
+      const positiveError=Math.abs(dot(Q,A)-dot(GX,GX)-dot(GY,GY))/Math.max(1,dot(Q,A));
+      check('A = −DG et forme quadratique positive',compositionError<1e-11&&positiveError<1e-12);
+      let mismatch=0;
+      for(const k of fluidIndices){
+        let lap=0;
+        for(const z of [k-1,k+1,k-N,k+N]) if(mask[z]) lap+=(Q[z]-Q[k])/(h*h);
+        mismatch+=(lap-B[k])**2;
+      }
+      const incompatibleRMS=Math.sqrt(mismatch/fluidCount);
+      check('Laplacien historique différent de DG',incompatibleRMS>1);
+      const random={U:U.slice(),V:V.slice()};
+      // Champ gradient fabriqué : la projection doit l'éliminer entièrement.
+      for(const k of fluidIndices) Q[k]=Math.cos((k%N+.5)*h*2*Math.PI)*Math.cos((Math.floor(k/N)+.5)*h*3*Math.PI)/12;
+      gradient(Q,GX,GY);
+      const pureGradient={U:GX.slice(),V:GY.slice()};
+      // Champ uniforme : dans le continu il est irrotationnel, mais il n’est
+      // pas un gradient G exact sur ce masque (demi-stencil aux parois).
+      U.fill(0);V.fill(0);
+      for(const k of fluidIndices){U[k]=.5;V[k]=-.3;}
+      const uniform={U:U.slice(),V:V.slice()};
+      // Champ solénoïdal fabriqué : rotation du gradient d'une fonction
+      // de courant compacte, suffisamment loin des parois. D_x D_y = D_y D_x.
+      Q.fill(0);
+      for(const k of fluidIndices){
+        const x=(k%N+.5)*h-.5,y=(Math.floor(k/N)+.5)*h-.5;
+        Q[k]=Math.max(0,1-(x*x+y*y)/.22**2)**3/20;
+      }
+      gradient(Q,GX,GY);
+      const solenoidal={U:GY.slice(),V:GX.map(x=>-x)};
+      const rest={U:new Float64Array(L),V:new Float64Array(L)};
+      for(const [name,input] of [['Sinusoïde localisée',localized],['Aléatoire (graine 71237)',random],['Gradient fabriqué',pureGradient],['Uniforme jusqu’à la paroi',uniform],['Solénoïdal fabriqué',solenoidal],['Repos',rest]]) {
+        U.set(input.U); V.set(input.V);
+        const before=divergenceRMS(U,V,D);
+        const preWall=faceDiagnostics(U,V,D);
+        const old=[];
+        if(input===localized) for(const iterations of [65,6500]) {
+          U.set(input.U);V.set(input.V);PN.fill(0);
+          legacyProject(U,V,P,PN,D,iterations);
+          old.push({iterations,rms:divergenceRMS(U,V,D),energy:moments(U,V).energy});
+        }
+        U.set(input.U);V.set(input.V);
+        const result=project(U,V,P,PN,D);
+        const walls=faceDiagnostics(U,V,D);
+        const energy=energyDiagnostics(input.U,input.V,U,V);
+        const correctedU=U.slice(),correctedV=V.slice();
+        // Vérification indépendante : D(U*) − dt DGp doit égaler D(U corrigé).
+        divergence(input.U,input.V,DC); gradient(P,GX,GY); divergence(GX,GY,B);
+        let eqError=0;
+        for(const k of fluidIndices) eqError=Math.max(eqError,Math.abs(DC[k]-dt*B[k]-D[k]));
+        const second=project(U,V,P,PN,D);
+        const idempotence=Math.max(...Array.from(fluidIndices,k=>Math.hypot(U[k]-correctedU[k],V[k]-correctedV[k])));
+        const scale=Math.max(1e-15,energy.before);
+        check(name+' : divergence et résidu explicite',result.converged && eqError<1e-10);
+        check(name+' : flux aux parois et bilan global',walls.wallMax===0&&walls.closure<1e-12&&walls.divError<1e-11&&preWall.closure<1e-12);
+        check(name+' : projection orthogonale, énergie non croissante',energy.after<=energy.before+1e-13&&energy.pythagoras/scale<1e-10&&Math.abs(energy.cross)/scale<1e-10);
+        check(name+' : idempotence',idempotence<1e-10&&second.converged);
+        if(input===pureGradient) check(name+' : gradient discret éliminé',energy.after/scale<1e-20);
+        if(input===solenoidal) check(name+' : conservation du champ et de son énergie',before<1e-12&&energy.removed<1e-24&&Math.abs(energy.before-energy.after)<1e-14);
+        rows.push({name,before,old,result,walls,preWall,energy,idempotence,eqError});
+      }
+      // Comparaison de la rotation des champs (la paroi d'escalier respecte 90°).
+      U.set(random.U);V.set(random.V);project(U,V,P,PN,D);
+      const rotatedU=new Float64Array(L),rotatedV=new Float64Array(L);
+      const rotate=k=>(N-1-Math.floor(k/N))+(k%N)*N;
+      for(const k of fluidIndices) {rotatedU[rotate(k)]=-random.V[k];rotatedV[rotate(k)]=random.U[k];}
+      project(rotatedU,rotatedV,P,PN,D);
+      const rotationError=Math.max(...Array.from(fluidIndices,k=>Math.hypot(rotatedU[rotate(k)]+V[k],rotatedV[rotate(k)]-U[k])));
+      check('Équivariance de la projection par rotation de 90°',rotationError<1e-10);
+      // Série temporelle : même code d'advection/injection/projection que le simulateur.
+      const jetsRuns=[];
+      for(const [position,angle,width,steps] of [[0,0,3.5,167],[0,0,7,167],[30,30,3.5,167],[45,-30,7,167]]) {
+        const jets=[nozzle(position,angle,width,.5,2),nozzle(position+180,angle,width,.5,2)];
+        const run=experiment(jets,jets.map(injectionCells),steps,true);
+        const label=`Jets ${position}° / ${position+180}°, angle relatif ${angle}°, ${width}%`;
+        check(label+' : divergence à tous les pas',run.maxDivergenceAfter<1e-10&&run.nonConverged===0);
+        check(label+' : symétrie',run.maxBefore<1e-10&&run.maxAfter<1e-10);
+        check(label+' : énergie de projection non croissante et théorème de Pythagore',run.maxEnergyIncrease<1e-13&&run.maxPythagoras<1e-12);
+        check(label+' : bilan injection / flux aux parois',run.maxClosure<1e-10&&run.maxWall===0&&run.maxFluxClosure<1e-12);
+        jetsRuns.push({label,run});
+      }
+      return {checks,rows,jetsRuns,adjointError,compositionError,positiveError,incompatibleRMS,rotationError,fluidCount};
+    }
+    function formatProjection(r) {
+      const f=x=>x.toExponential(6);
+      const out=[`Grille ${N} × ${N} ; ${r.fluidCount} cellules fluides ; h = ${h} ; dt = ${dt}`,
+        `Erreur relative d’adjonction : ${f(r.adjointError)}`,
+        `Erreur max de composition A = −DG : ${f(r.compositionError)}`,
+        `Erreur relative de positivité : ${f(r.positiveError)}`,
+        `RMS(L historique − DG), sur le champ de pression aléatoire : ${f(r.incompatibleRMS)}`,
+        `Erreur max de rotation 90° : ${f(r.rotationError)}`,''];
+      for(const row of r.rows) {
+        const {name,before,result,walls,energy,idempotence,eqError,old}=row;
+        out.push(name,`  RMS avant : ${f(before)}`);
+        for(const x of old) out.push(`  Jacobi historique (${x.iterations}) : RMS ${f(x.rms)} ; E ${f(x.energy)}`);
+        out.push(`  Projection compatible (${result.iterations}) : RMS ${f(result.rms)}`,
+          `  Résidu de l’équation : erreur de fermeture ${f(eqError)}`,
+          `  Flux normal max : ${f(walls.wallMax)} ; ${walls.wallFaces} faces de paroi`,
+          `  Fermeture du flux global : ${f(walls.closure)}`,
+          `  E avant : ${f(energy.before)} ; E après : ${f(energy.after)}`,
+          `  E retirée : ${f(energy.removed)} ; erreur Pythagore : ${f(energy.pythagoras)}`,
+          `  Écart max après 2e projection : ${f(idempotence)}`,'');
+      }
+      for(const {label,run} of r.jetsRuns) out.push(label+` — ${run.steps} pas`,
+        `  RMS max avant / après : ${f(run.maxDivergenceBefore)} / ${f(run.maxDivergenceAfter)}`,
+        `  Écart max de symétrie après : ${f(run.maxAfter)}`,
+        `  Augmentation max E par projection : ${f(run.maxEnergyIncrease)}`,
+        `  Erreur max Pythagore : ${f(run.maxPythagoras)}`,
+        `  Flux normal max : ${f(run.maxWall)} ; fermeture max ${f(run.maxFluxClosure)}`,
+        `  Échec convergence : ${run.nonConverged} ; itérations max : ${run.maxIterations}`,'');
+      out.push(`Vérifications : ${r.checks.filter(c=>c.pass).length}/${r.checks.length} réussies`,...r.checks.filter(c=>!c.pass).map(c=>'ÉCHEC : '+c.name));
+      return out.join('\n');
+    }
+    $('projectionTest').onclick=()=>{
+      $('projectionTest').disabled=true;
+      $('projectionResults').textContent='Calcul en cours…';
+      setTimeout(()=>{
+        try{$('projectionResults').textContent=formatProjection(projectionExperiments());}
+        catch(e){$('projectionResults').textContent='Erreur : '+e.message;}
+        finally{$('projectionTest').disabled=false;}
+      },30);
+    };
+
     // Le même code peut être relancé sans changer les réglages ni le champ animé.
     function sweep(step=1) {
       const data=['largeur_pct;position_deg;cellules_avant;cellules_intersectees;surface_equiv;Q_equiv_avant;Q_equiv_surfaces;Q_equiv_apres;P_avant;P_surfaces;P_apres;E_avant;E_surfaces;E_apres;E_cible;erreur_symetrie'];
@@ -1181,5 +1518,6 @@
   </script>
 </body>
 </html>
+
 
 
